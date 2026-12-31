@@ -2871,7 +2871,7 @@ mod tests {
                             _ => 1 + random() % 20,
                         };
                         Interval {
-                            chrom: format!("chr{}", 1 + random() % 3).into(),
+                            chrom: String::from(["chr1", "chr2", "chr3"][(random() % 3) as usize]),
                             start,
                             stop: start + length,
                             ..Default::default()
@@ -2943,13 +2943,13 @@ mod tests {
                             .iter()
                             .flatten()
                             .filter(|b| b.chrom == query.chrom)
-                            .filter_map(|b| {
+                            .map(|b| {
                                 if b.stop <= query.start {
-                                    Some((query.start - b.stop, true))
+                                    (query.start - b.stop, true)
                                 } else if b.start >= query.stop {
-                                    Some((b.start - query.stop, true))
+                                    (b.start - query.stop, true)
                                 } else {
-                                    Some((0, false))
+                                    (0, false)
                                 }
                             })
                             .filter(|(distance, apart)| {

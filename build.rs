@@ -16,7 +16,7 @@ fn main() {
 
     if allow_build_python_rpath {
         let config = pyo3_build_config::get();
-        if let Some(lib_dir) = &config.lib_dir {
+        if let Some(lib_dir) = config.lib_dir() {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir);
         }
     }

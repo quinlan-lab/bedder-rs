@@ -28,7 +28,7 @@ use rust_htslib as htslib;
 ///     print(bed_record.chrom, bed_record.start, bed_record.stop)
 ///     bed_record.set_name("example")
 /// ```
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)] // Added Debug for easier inspection
 pub struct PyBedRecord {
     inner: Arc<Mutex<Position>>,
@@ -194,7 +194,7 @@ impl PyBedRecord {
 ///     if dp is not None:
 ///         print("depth:", dp)
 /// ```
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyVcfRecord {
     inner: Arc<Mutex<Position>>,
@@ -672,7 +672,7 @@ impl PyVcfRecord {
 ///     for overlap in fragment:
 ///         print(overlap.chrom, overlap.start, overlap.stop)
 /// ```
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyReportFragment {
     inner: crate::report::ReportFragment,
@@ -702,7 +702,7 @@ impl PyReportFragmentIter {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyReportOptions {
     inner: Arc<ReportOptions>,
@@ -815,7 +815,7 @@ impl From<crate::report::ReportFragment> for PyReportFragment {
 ///     add_fragment(fragment): Add a report fragment to the collection
 ///     count_overlaps_by_id(): Get count of overlaps for each query ID
 ///     count_bases_by_id(): Get count of overlapping bases for each query ID
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyReport {
     inner: Arc<crate::report::Report>,
@@ -903,7 +903,7 @@ impl PyReport {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 struct PyReportIter {
     inner: Arc<crate::report::Report>,
@@ -944,7 +944,7 @@ use std::sync::Arc;
 /// vcf_record = position.vcf()
 /// print(vcf_record.REF)
 /// ```
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyPosition {
     inner: Arc<Mutex<Position>>, // Use the trait object
@@ -1064,7 +1064,7 @@ impl PyPosition {
 }
 
 /// Python wrapper for IntersectionMode
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyIntersectionMode {
     inner: IntersectionMode,
@@ -1096,7 +1096,7 @@ impl PyIntersectionMode {
 }
 
 /// Python wrapper for IntersectionPart
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyIntersectionPart {
     inner: IntersectionPart,
@@ -1155,7 +1155,7 @@ impl PyIntersectionPart {
 }
 
 /// Python wrapper for OverlapAmount
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyOverlapAmount {
     inner: OverlapAmount,
@@ -1194,7 +1194,7 @@ impl PyOverlapAmount {
 }
 
 /// A Python wrapper for Intersections
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyIntersections {
     inner: crate::intersection::Intersections,
