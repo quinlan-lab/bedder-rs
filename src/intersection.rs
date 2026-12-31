@@ -355,16 +355,13 @@ impl<'a> IntersectionIterator<'a> {
         }
 
         // We need a current position to calculate skip position
-        let current_pos = if let Some(ref prev) = self.previous_interval {
-            match prev.try_lock() {
-                Some(guard) => guard.clone(), // Clone the position instead of borrowing
-                None => {
-                    log::info!("failed to acquire lock for previous interval in should_skip_ahead");
-                    return None; // Failed to acquire lock
-                }
+        let prev = self.previous_interval.as_ref()?;
+        let current_pos = match prev.try_lock() {
+            Some(guard) => guard.clone(), // Clone the position instead of borrowing
+            None => {
+                log::info!("failed to acquire lock for previous interval in should_skip_ahead");
+                return None; // Failed to acquire lock
             }
-        } else {
-            return None;
         };
 
         // Later base intervals may still be near intervals that were already pulled.
@@ -2400,7 +2397,7 @@ mod tests {
                     iv.stop() > base_start,
                     "stale queue interval retained: base_start={}, interval={:?}",
                     base_start,
-                    &*iv
+                    *iv
                 );
             }
         }
@@ -3191,7 +3188,7 @@ mod tests {
                         dist,
                         max_distance,
                         base_start,
-                        &*iv
+                        *iv
                     );
                 }
             }

@@ -118,10 +118,10 @@ impl Column<'_> {
     }
 }
 
-impl TryFrom<&str> for ValueParser {
-    type Error = ColumnError;
+impl FromStr for ValueParser {
+    type Err = ColumnError;
 
-    fn try_from(s: &str) -> Result<Self, ColumnError> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             s if s.starts_with("py:") => {
                 let rest = s.strip_prefix("py:").unwrap();
@@ -140,6 +140,14 @@ impl TryFrom<&str> for ValueParser {
             "original_interval" | "oi" => Ok(ValueParser::OriginalInterval),
             _ => Err(ColumnError::InvalidValueParser(s.to_string())),
         }
+    }
+}
+
+impl TryFrom<&str> for ValueParser {
+    type Error = ColumnError;
+
+    fn try_from(s: &str) -> Result<Self, ColumnError> {
+        s.parse()
     }
 }
 
@@ -459,10 +467,10 @@ impl TryFrom<&str> for Type {
     }
 }
 
-impl TryFrom<&str> for Number {
-    type Error = ColumnError;
+impl FromStr for Number {
+    type Err = ColumnError;
 
-    fn try_from(s: &str) -> Result<Self, ColumnError> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "not" => Ok(Number::Not),
             "one" | "1" => Ok(Number::One),
@@ -471,6 +479,14 @@ impl TryFrom<&str> for Number {
             "dot" | "." => Ok(Number::Dot),
             _ => Err(ColumnError::InvalidNumber(s.to_string())),
         }
+    }
+}
+
+impl TryFrom<&str> for Number {
+    type Error = ColumnError;
+
+    fn try_from(s: &str) -> Result<Self, ColumnError> {
+        s.parse()
     }
 }
 
