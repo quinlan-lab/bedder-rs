@@ -35,6 +35,16 @@ pub struct IntersectionIterator<'a> {
     // enumeration counts these entries and periodically compacts the cache.
     dequeue: VecDeque<QueueEntry>,
 
+    // Used only in closest/max-distance modes: intervals on the base chromosome
+    // that end at or before the base start, sorted by stop (nearest last).
+    // Base starts never decrease, so an interval that is behind stays behind,
+    // and only the last `n_closest` / those within `max_distance` are kept.
+    behind: VecDeque<QueueEntry>,
+
+    // (chromosome index, largest stop) over base intervals seen on that chromosome.
+    // Seeking the base stream to before this could replay a returned interval.
+    max_base_stop: (usize, u64),
+
     // this is only kept for error checking so we can track if intervals are out of order.
     previous_interval: Option<Arc<Mutex<Position>>>,
 
@@ -201,6 +211,11 @@ impl Iterator for IntersectionIterator<'_> {
         }
         // drop intervals from Q that are strictly before the base interval.
         self.pop_front(base);
+        self.max_base_stop = if self.max_base_stop.0 == base_chrom_idx {
+            (base_chrom_idx, self.max_base_stop.1.max(base_stop))
+        } else {
+            (base_chrom_idx, base_stop)
+        };
 
         let base_interval = Arc::new(Mutex::new(base_interval));
         self.previous_interval = Some(base_interval.clone());
@@ -211,18 +226,11 @@ impl Iterator for IntersectionIterator<'_> {
         if let Err(e) = self.pull_through_heap(base_interval.clone(), base) {
             return Some(Err(e));
         }
-        // In closest/max-distance modes, pull_through_heap can enqueue additional
-        // behind-base intervals that are already outside the retention window for
-        // this same base interval. Prune again to keep queue scans bounded.
-        if self.n_closest > 0 || self.max_distance > 0 {
-            self.pop_front(base);
-        }
-
         let mut overlapping_positions = Vec::new();
         // de-Q contains all intervals that can overlap with the base interval.
         // de-Q is sorted.
         // We iterate through (again) and add those to overlapping positions.
-        if self.n_closest <= 0 && self.max_distance <= 0 {
+        if !self.keeps_nearby() {
             let mut stale_count = 0;
             for q in self.dequeue.iter() {
                 if q.chrom_index < base_chrom_idx
@@ -248,126 +256,7 @@ impl Iterator for IntersectionIterator<'_> {
                 });
             }
         } else {
-            // logic for closest `n` and/or `max_distance` without extra allocations.
-
-            // 1. Find the split point in `dequeue` which is the index of the first interval
-            // that is NOT before our `base_interval`.
-            let mut split_point = 0;
-            for (i, q) in self.dequeue.iter().enumerate() {
-                if q.chrom_index < base_chrom_idx {
-                    split_point = i + 1;
-                    continue;
-                } else if q.chrom_index > base_chrom_idx {
-                    break;
-                }
-
-                if q.stop <= base_start {
-                    split_point = i + 1;
-                } else {
-                    break;
-                }
-            }
-
-            // 2. We now have pointers to the end of the 'before' list and the start of the 'not-before' list.
-            let mut before_ptr = split_point.checked_sub(1);
-            let mut after_ptr = split_point;
-
-            // 3. Collect all overlapping intervals first. They have distance 0.
-            while let Some(q) = self.dequeue.get(after_ptr) {
-                if q.chrom_index == base_chrom_idx && q.start < base_stop {
-                    overlapping_positions.push(q.intersection.clone());
-                    after_ptr += 1;
-                } else {
-                    break;
-                }
-            }
-
-            // 4. If we still need more intervals (for n_closest), get them from `before` and `after` parts of dequeue.
-            if self.n_closest > 0 {
-                let mut closest_candidates = Vec::new();
-                closest_candidates.extend(overlapping_positions.into_iter().map(|o| (0, o)));
-
-                while closest_candidates.len() < self.n_closest as usize {
-                    let before_o = before_ptr.and_then(|p| self.dequeue.get(p));
-                    let after_o = self.dequeue.get(after_ptr);
-
-                    if before_o.is_none() && after_o.is_none() {
-                        break;
-                    }
-
-                    let dist_l = before_o.map_or(u64::MAX, |o| {
-                        if o.chrom_index != base_chrom_idx {
-                            return u64::MAX;
-                        }
-                        let dist = base_start - o.stop;
-                        if self.max_distance > 0 && dist > self.max_distance as u64 {
-                            u64::MAX
-                        } else {
-                            dist
-                        }
-                    });
-
-                    let dist_r = after_o.map_or(u64::MAX, |o| {
-                        if o.chrom_index != base_chrom_idx {
-                            return u64::MAX;
-                        }
-                        let dist = o.start - base_stop;
-                        if self.max_distance > 0 && dist > self.max_distance as u64 {
-                            u64::MAX
-                        } else {
-                            dist
-                        }
-                    });
-
-                    if dist_l == u64::MAX && dist_r == u64::MAX {
-                        break;
-                    }
-
-                    if dist_l <= dist_r {
-                        closest_candidates.push((dist_l, before_o.unwrap().intersection.clone()));
-                        before_ptr = before_ptr.unwrap().checked_sub(1);
-                    } else {
-                        closest_candidates.push((dist_r, after_o.unwrap().intersection.clone()));
-                        after_ptr += 1;
-                    }
-                }
-
-                // Candidates are gathered from queue metadata; sort by cached distance.
-                closest_candidates.sort_by_key(|(dist, _)| *dist);
-                closest_candidates.truncate(self.n_closest as usize);
-                overlapping_positions = closest_candidates.into_iter().map(|(_, o)| o).collect();
-            } else {
-                // n_closest is 0, but max_distance is set. Collect all within distance.
-                while let Some(p) = before_ptr {
-                    let o = &self.dequeue[p];
-                    if o.chrom_index == base_chrom_idx {
-                        debug_assert!(base_start >= o.stop);
-                        let dist = base_start - o.stop;
-                        if self.max_distance >= 0 && dist <= self.max_distance as u64 {
-                            overlapping_positions.push(o.intersection.clone());
-                        } else {
-                            break;
-                        }
-                    } else if o.chrom_index < base_chrom_idx {
-                        break;
-                    }
-                    before_ptr = p.checked_sub(1);
-                }
-                while let Some(o) = self.dequeue.get(after_ptr) {
-                    if o.chrom_index == base_chrom_idx {
-                        debug_assert!(o.start >= base_stop);
-                        let dist = o.start - base_stop;
-                        if self.max_distance >= 0 && dist <= self.max_distance as u64 {
-                            overlapping_positions.push(o.intersection.clone());
-                            after_ptr += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
+            self.collect_nearby(base, &mut overlapping_positions);
         }
         if !overlapping_positions.is_empty() {
             log::trace!("overlapping_positions: {:?}", overlapping_positions);
@@ -435,6 +324,8 @@ impl<'a> IntersectionIterator<'a> {
             min_heap,
             chromosome_order,
             dequeue: VecDeque::new(),
+            behind: VecDeque::new(),
+            max_base_stop: (0, 0),
             previous_interval: None,
             called,
             parked_chroms,
@@ -446,10 +337,15 @@ impl<'a> IntersectionIterator<'a> {
         })
     }
 
-    /// Peek at the next position from the min heap without consuming it
+    /// Peek at the next position from the min heap without consuming it.
+    /// Returns None if a parked stream could still have records on an earlier
+    /// chromosome; this is the same condition used by `pull_through_heap`.
     #[inline]
     fn peek_next_heap_position(&self) -> Option<&Position> {
-        self.min_heap.peek().map(|rop| &rop.position)
+        self.min_heap
+            .peek()
+            .filter(|rop| rop.chromosome_index <= self.min_parked_chrom)
+            .map(|rop| &rop.position)
     }
 
     /// Determine if we should skip ahead in the base iterator based on the next heap position
@@ -471,12 +367,23 @@ impl<'a> IntersectionIterator<'a> {
             return None;
         };
 
-        // Otherwise check the heap
-        if let Some(next_pos) = self.peek_next_heap_position() {
-            return self.calculate_skip_position(&current_pos, next_pos);
+        // Later base intervals may still be near intervals that were already pulled.
+        if !self.behind.is_empty() {
+            return None;
         }
-
-        None
+        // The queue precedes the heap, so its front is the next database interval.
+        let skip = if let Some(next) = self.dequeue.front() {
+            let next_pos = next.intersection.interval.try_lock()?;
+            self.calculate_skip_position(&current_pos, &next_pos)
+        } else {
+            self.calculate_skip_position(&current_pos, self.peek_next_heap_position()?)
+        }?;
+        // An indexed seek returns every interval that reaches the region, so it must
+        // not reach back to one that was already returned (readers seek to start - 1).
+        if skip.chrom() == current_pos.chrom() && skip.start() <= self.max_base_stop.1 + 1 {
+            return None;
+        }
+        Some(skip)
     }
 
     /// Calculate where to skip to based on current and next positions.
@@ -500,9 +407,19 @@ impl<'a> IntersectionIterator<'a> {
             if next_chrom_idx > current_chrom_idx {
                 // Skip to the start of the next chromosome where database intervals exist
                 // Create a generic interval to avoid mixing file-specific Position metadata
+                // Query intervals before the database interval can still be near it.
+                let start = if self.max_distance > 0 {
+                    next_pos
+                        .start()
+                        .saturating_sub(self.max_distance as u64 + 100)
+                } else if self.n_closest > 0 {
+                    0
+                } else {
+                    next_pos.start()
+                };
                 let skip_pos = Position::Interval(crate::interval::Interval {
                     chrom: next_pos.chrom().to_string(),
-                    start: next_pos.start(),
+                    start,
                     stop: usize::MAX as u64,
                     ..Default::default()
                 });
@@ -637,46 +554,165 @@ impl<'a> IntersectionIterator<'a> {
         Ok(())
     }
 
-    /// Drop intervals from Q that are too far behind the base interval.
-    ///
-    /// For plain overlap mode (`n_closest <= 0` and `max_distance <= 0`), any
-    /// interval ending at/before base.start can never overlap this or future base
-    /// intervals, so it should be removed immediately.
-    ///
-    /// For distance-constrained mode (`max_distance > 0`), keep only those within
-    /// max_distance behind base.start.
-    ///
-    /// For unbounded closest mode (`n_closest > 0` and `max_distance <= 0`), keep
-    /// historical intervals because they may still be among the closest.
-    fn pop_front(&mut self, base: IntervalCoordinates) {
-        let base_chrom_idx = base.chrom_index;
-        let base_start = base.start;
-        loop {
-            let should_pop = if let Some(interval) = self.dequeue.front() {
-                if interval.chrom_index != base_chrom_idx {
-                    interval.chrom_index < base_chrom_idx
-                } else if interval.stop <= base_start {
-                    if self.n_closest > 0 && self.max_distance <= 0 {
-                        false
-                    } else if self.max_distance > 0 {
-                        let dist = base_start - interval.stop;
-                        dist > self.max_distance as u64
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+    /// True in closest/max-distance modes, where non-overlapping intervals can be reported.
+    #[inline]
+    fn keeps_nearby(&self) -> bool {
+        self.n_closest > 0 || self.max_distance > 0
+    }
 
-            if should_pop {
-                self.dequeue.pop_front();
+    /// Whether `distance` is allowed by `max_distance` (no limit if it is unset).
+    #[inline]
+    fn within_max_distance(&self, distance: u64) -> bool {
+        self.max_distance <= 0 || distance <= self.max_distance as u64
+    }
+
+    /// Remember an interval that ends at or before the base start, keeping only
+    /// those that can still be reported for this or a later base interval.
+    fn push_behind(&mut self, entry: QueueEntry, base: IntervalCoordinates) {
+        if !self.within_max_distance(base.start - entry.stop) {
+            return;
+        }
+        // Newly expired intervals nearly always belong at the end.
+        let at = if self.behind.back().is_none_or(|b| b.stop <= entry.stop) {
+            self.behind.len()
+        } else {
+            self.behind.partition_point(|b| b.stop <= entry.stop)
+        };
+        self.behind.insert(at, entry);
+        if self.n_closest > 0 && self.behind.len() > self.n_closest as usize {
+            self.behind.pop_front();
+        }
+    }
+
+    /// Drop intervals that cannot be reported for this or any later base interval.
+    ///
+    /// For plain overlap mode, that is any prefix of Q ending at/before base.start.
+    ///
+    /// In closest/max-distance modes, every interval in Q ending at/before
+    /// base.start is moved to `behind`, including those that follow a longer
+    /// interval that is still live. Q then holds only overlapping and later intervals.
+    fn pop_front(&mut self, base: IntervalCoordinates) {
+        let is_behind = |q: &QueueEntry| q.stop <= base.start;
+        while self.dequeue.front().is_some_and(|q| {
+            q.chrom_index < base.chrom_index
+                || (!self.keeps_nearby() && q.chrom_index == base.chrom_index && is_behind(q))
+        }) {
+            self.dequeue.pop_front();
+        }
+        if !self.keeps_nearby() {
+            return;
+        }
+
+        if self
+            .behind
+            .front()
+            .is_some_and(|q| q.chrom_index != base.chrom_index)
+        {
+            self.behind.clear();
+        }
+        while self
+            .behind
+            .front()
+            .is_some_and(|q| !self.within_max_distance(base.start - q.stop))
+        {
+            self.behind.pop_front();
+        }
+
+        // Q is start-sorted, so only this prefix can have ended. Whatever stays
+        // in it spans base.start, so rescanning it is bounded by the overlaps.
+        let started = |q: &QueueEntry| q.chrom_index == base.chrom_index && q.start <= base.start;
+        if !self
+            .dequeue
+            .iter()
+            .take_while(|q| started(q))
+            .any(is_behind)
+        {
+            return;
+        }
+        let mut live = Vec::new();
+        while self.dequeue.front().is_some_and(started) {
+            let entry = self.dequeue.pop_front().expect("front was just checked");
+            if is_behind(&entry) {
+                self.push_behind(entry, base);
             } else {
-                break;
+                live.push(entry);
             }
         }
+        for entry in live.into_iter().rev() {
+            self.dequeue.push_front(entry);
+        }
+    }
+
+    /// Collect the intervals to report in closest/max-distance modes: overlaps
+    /// first, then the rest by increasing distance (closest) or those before
+    /// followed by those after (max-distance only).
+    fn collect_nearby(&self, base: IntervalCoordinates, out: &mut Vec<Intersection>) {
+        let limit = if self.n_closest > 0 {
+            self.n_closest as usize
+        } else {
+            usize::MAX
+        };
+        // pop_front left only intervals on this or later chromosomes that end after base.start.
+        let mut queued = self
+            .dequeue
+            .iter()
+            .take_while(|q| q.chrom_index == base.chrom_index)
+            .peekable();
+        while out.len() < limit {
+            let Some(q) = queued.next_if(|q| q.start < base.stop) else {
+                break;
+            };
+            out.push(q.intersection.clone());
+        }
+
+        let mut before = self
+            .behind
+            .iter()
+            .rev()
+            .map(|q| (base.start - q.stop, q))
+            .peekable();
+        let mut after = queued
+            .map(|q| (q.start.saturating_sub(base.stop), q))
+            .take_while(|(distance, _)| self.within_max_distance(*distance))
+            .peekable();
+        while out.len() < limit {
+            let take_before = match (before.peek(), after.peek()) {
+                (Some((b, _)), Some((a, _))) => self.n_closest <= 0 || b <= a,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let next = if take_before {
+                before.next()
+            } else {
+                after.next()
+            };
+            out.extend(next.map(|(_, q)| q.intersection.clone()));
+        }
+    }
+
+    /// Given the coordinates of the last interval pulled, and the number of
+    /// intervals pulled that start after the base, return true if no later
+    /// interval can be reported for this base.
+    #[inline]
+    fn pulled_enough(
+        &self,
+        chrom_index: usize,
+        start: u64,
+        after_count: usize,
+        base: IntervalCoordinates,
+    ) -> bool {
+        if chrom_index != base.chrom_index {
+            return chrom_index > base.chrom_index;
+        }
+        if start < base.stop {
+            return false;
+        }
+        if !self.keeps_nearby() {
+            return true;
+        }
+        (self.n_closest > 0 && after_count >= self.n_closest as usize)
+            || !self.within_max_distance(start - base.stop)
     }
 
     fn out_of_order(&self, interval: &Position, base: IntervalCoordinates) -> bool {
@@ -716,13 +752,19 @@ impl<'a> IntersectionIterator<'a> {
         // A queued lookahead proves that all B records that could overlap this
         // A have already passed through the start-ordered heap. Reuse it until
         // A catches up, including when a wide A is followed by a narrower one.
-        if !needs_reactivation && self.n_closest <= 0 && self.max_distance <= 0 {
-            if let Some(last) = self.dequeue.back() {
-                if last.chrom_index > base_chrom_idx
-                    || (last.chrom_index == base_chrom_idx && last.start >= base_stop)
-                {
-                    return Ok(());
-                }
+        let mut after_count = 0;
+        if let Some(last) = self.dequeue.back() {
+            if self.n_closest > 0 && last.chrom_index == base_chrom_idx {
+                // Q is sorted and has nothing past this chromosome.
+                after_count = self.dequeue.len()
+                    - self.dequeue.partition_point(|q| {
+                        (q.chrom_index, q.start) < (base_chrom_idx, base_stop)
+                    });
+            }
+            if !needs_reactivation
+                && self.pulled_enough(last.chrom_index, last.start, after_count, base)
+            {
+                return Ok(());
             }
         }
         let base_locked = base_interval
@@ -806,51 +848,37 @@ impl<'a> IntersectionIterator<'a> {
                 }
             }
 
-            // In plain overlap mode, an interval strictly before the current
-            // base cannot overlap this or any later sorted base interval. This
-            // matters when a query starts on a later chromosome: otherwise all
-            // preceding database records are materialized in the queue before
-            // next() gets another chance to call pop_front().
+            // An interval strictly before the current base cannot overlap this or
+            // any later sorted base interval. This matters when a query starts on
+            // a later chromosome: otherwise all preceding database records are
+            // materialized in the queue before next() gets another chance to call
+            // pop_front(). Closest/max-distance modes keep the few that are near.
             let position_start = position.start();
             let position_stop = position.stop();
             let strictly_before_base = chromosome_index < base_chrom_idx
                 || (chromosome_index == base_chrom_idx && position_stop <= base_start);
-            let keep_for_distance_or_closest = self.max_distance > 0 || self.n_closest > 0;
-            if keep_for_distance_or_closest || !strictly_before_base {
-                let rc_pos = Arc::new(Mutex::new(position));
-                let intersection = Intersection {
-                    interval: rc_pos.clone(),
-                    id: file_index as u32,
-                };
-                self.dequeue.push_back(QueueEntry {
-                    intersection,
+            let keep_behind = self.keeps_nearby() && chromosome_index == base_chrom_idx;
+            if keep_behind || !strictly_before_base {
+                let entry = QueueEntry {
+                    intersection: Intersection {
+                        interval: Arc::new(Mutex::new(position)),
+                        id: file_index as u32,
+                    },
                     chrom_index: chromosome_index,
                     start: position_start,
                     stop: position_stop,
-                });
+                };
+                if strictly_before_base {
+                    self.push_behind(entry, base);
+                } else {
+                    if chromosome_index == base_chrom_idx && position_start >= base_stop {
+                        after_count += 1;
+                    }
+                    self.dequeue.push_back(entry);
+                }
             }
 
-            // if this position is after base_interval, we can stop pulling through heap
-            // (but for n_closest, we need to keep pulling to get enough "after" intervals)
-            let should_break = if (base_chrom_idx < chromosome_index)
-                || (base_chrom_idx == chromosome_index && base_stop <= position_start)
-            {
-                if self.n_closest <= 0 {
-                    true
-                } else {
-                    // For n_closest, count how many intervals we have after base_interval.
-                    let after_count = self
-                        .dequeue
-                        .iter()
-                        .filter(|o| o.chrom_index == base_chrom_idx && o.start >= base_stop)
-                        .count();
-                    // Stop if we have enough intervals after the base.
-                    after_count >= self.n_closest as usize
-                }
-            } else {
-                false
-            };
-            if should_break {
+            if self.pulled_enough(chromosome_index, position_start, after_count, base) {
                 break;
             }
         }
@@ -984,7 +1012,8 @@ mod tests {
                     .records
                     .iter()
                     .filter(|record| {
-                        record.chrom() == query.chrom() && record.stop() > query.start()
+                        // Readers seek to start - 1, so bookended records are returned.
+                        record.chrom() == query.chrom() && record.stop() >= query.start()
                     })
                     .cloned()
                     .collect();
@@ -1031,6 +1060,42 @@ mod tests {
             .collect();
         assert_eq!(overlap_counts, vec![1, 1, 2]);
         assert_eq!(query_log.lock().len(), 3);
+    }
+
+    #[test]
+    fn skipping_does_not_pass_chromosomes_of_parked_streams() {
+        let chrom_order = parse_genome("chr1\nchr2\nchr3\n".as_bytes()).unwrap();
+        let interval = |chrom: &str| Interval {
+            chrom: String::from(chrom),
+            start: 100,
+            stop: 200,
+            ..Default::default()
+        };
+        // Nothing on chr1, so this parks there with its chr2 record unseen.
+        let scoped = ChromosomeScopedIntervals {
+            records: vec![Position::Interval(interval("chr2"))],
+            active: std::collections::VecDeque::new(),
+            queries: Arc::new(Mutex::new(Vec::new())),
+        };
+        let later = Intervals::new(String::from("later"), vec![interval("chr3")]);
+        let iter = IntersectionIterator::new(
+            Box::new(SeekableIntervals {
+                records: vec![interval("chr1"), interval("chr2"), interval("chr3")],
+                next: 0,
+                region: None,
+            }),
+            vec![Box::new(later), Box::new(scoped)],
+            &chrom_order,
+            0,
+            0,
+            true,
+        )
+        .unwrap();
+        let hits: Vec<_> = iter
+            .flat_map(|result| result.unwrap().overlapping)
+            .map(|hit| (hit.id, hit.interval.lock().chrom().to_string()))
+            .collect();
+        assert_eq!(hits, vec![(1, "chr2".to_string()), (0, "chr3".to_string())]);
     }
 
     #[test]
@@ -1590,10 +1655,11 @@ mod tests {
             start: base_interval1.start(),
             stop: base_interval1.stop(),
         });
-        assert_eq!(iter.dequeue.len(), 2);
+        assert_eq!(iter.behind.len() + iter.dequeue.len(), 2);
         let starts: Vec<u64> = iter
-            .dequeue
+            .behind
             .iter()
+            .chain(iter.dequeue.iter())
             .map(|i| {
                 i.intersection
                     .interval
@@ -1606,6 +1672,7 @@ mod tests {
 
         // Scenario 2: different chromosomes
         iter.dequeue.clear();
+        iter.behind.clear();
         let intervals_to_add = vec![
             Interval {
                 chrom: String::from("chr1"),
@@ -1652,10 +1719,11 @@ mod tests {
             start: base_interval2.start(),
             stop: base_interval2.stop(),
         });
-        assert_eq!(iter.dequeue.len(), 2);
+        assert_eq!(iter.behind.len() + iter.dequeue.len(), 2);
         let chroms: Vec<String> = iter
-            .dequeue
+            .behind
             .iter()
+            .chain(iter.dequeue.iter())
             .map(|i| {
                 i.intersection
                     .interval
@@ -2750,6 +2818,287 @@ mod tests {
         }
     }
 
+    /// Returns every overlap with a seek region, like an indexed reader.
+    struct SeekableIntervals {
+        records: Vec<Interval>,
+        next: usize,
+        region: Option<(String, u64)>,
+    }
+
+    impl PositionedIterator for SeekableIntervals {
+        fn name(&self) -> String {
+            String::from("seekable")
+        }
+
+        fn next_position(&mut self, query: Option<&Position>) -> Option<io::Result<Position>> {
+            if let Some(q) = query {
+                self.region = Some((String::from(q.chrom()), q.start().saturating_sub(1)));
+                self.next = 0;
+            }
+            while let Some(record) = self.records.get(self.next) {
+                self.next += 1;
+                // Unlike a real region query, continue past the region's chromosome.
+                if let Some((chrom, start)) = &self.region {
+                    if record.chrom < *chrom || (record.chrom == *chrom && record.stop <= *start) {
+                        continue;
+                    }
+                }
+                return Some(Ok(Position::Interval(record.clone())));
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn test_nearby_modes_match_brute_force() {
+        let chrom_order = parse_genome("chr1\nchr2\nchr3\n".as_bytes()).unwrap();
+        for seed in 0..400_u64 {
+            let mut state = seed + 1;
+            let mut random = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                state >> 32
+            };
+            // Vary density; stretched coordinates exercise long skips.
+            let span = [200, 1_000, 3_000_000][(seed % 3) as usize];
+            let mut make_intervals = |count| {
+                let mut ivs: Vec<_> = (0..count)
+                    .map(|_| {
+                        let start = random() % span;
+                        // mix short, long and zero-length intervals.
+                        let length = match random() % 10 {
+                            0 => 0,
+                            1 => random() % span,
+                            _ => 1 + random() % 20,
+                        };
+                        Interval {
+                            chrom: format!("chr{}", 1 + random() % 3).into(),
+                            start,
+                            stop: start + length,
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                ivs.sort_by_key(|iv| (chrom_order[&iv.chrom].index, iv.start, iv.stop));
+                ivs
+            };
+            let queries = make_intervals(40);
+            let databases = [make_intervals(30), make_intervals(5), vec![]];
+
+            for (max_distance, n_closest) in [
+                (0, 1),
+                (0, 3),
+                (0, 100),
+                (15, 0),
+                (300, 0),
+                (15, 2),
+                (300, 1),
+                (0, 0),
+            ] {
+                // Bit i of `indexed` makes database i park at the end of each chromosome.
+                for (can_skip_ahead, indexed) in [false, true]
+                    .into_iter()
+                    .flat_map(|s| (0..4).map(move |i| (s, i)))
+                {
+                    let context =
+                        format!("seed={seed} d={max_distance} n={n_closest} skip={can_skip_ahead} indexed={indexed}");
+                    let iter = IntersectionIterator::new(
+                        Box::new(SeekableIntervals {
+                            records: queries.clone(),
+                            next: 0,
+                            region: None,
+                        }),
+                        databases
+                            .iter()
+                            .enumerate()
+                            .map(|(i, records)| -> Box<dyn PositionedIterator> {
+                                if indexed & (1 << i) == 0 {
+                                    return Box::new(Intervals::new(
+                                        String::from("B"),
+                                        records.clone(),
+                                    ));
+                                }
+                                Box::new(ChromosomeScopedIntervals {
+                                    records: records
+                                        .iter()
+                                        .cloned()
+                                        .map(Position::Interval)
+                                        .collect(),
+                                    active: std::collections::VecDeque::new(),
+                                    queries: Arc::new(Mutex::new(Vec::new())),
+                                })
+                            })
+                            .collect(),
+                        &chrom_order,
+                        max_distance,
+                        n_closest,
+                        can_skip_ahead,
+                    )
+                    .unwrap();
+                    let mut results = iter
+                        .map(|r| r.unwrap_or_else(|e| panic!("{context}: {e}")))
+                        .peekable();
+
+                    for query in &queries {
+                        let mut expected: Vec<u64> = databases
+                            .iter()
+                            .flatten()
+                            .filter(|b| b.chrom == query.chrom)
+                            .filter_map(|b| {
+                                if b.stop <= query.start {
+                                    Some((query.start - b.stop, true))
+                                } else if b.start >= query.stop {
+                                    Some((b.start - query.stop, true))
+                                } else {
+                                    Some((0, false))
+                                }
+                            })
+                            .filter(|(distance, apart)| {
+                                !apart
+                                    || (n_closest > 0 && max_distance == 0)
+                                    || (max_distance > 0 && *distance <= max_distance as u64)
+                            })
+                            .map(|(distance, _)| distance)
+                            .collect();
+                        expected.sort_unstable();
+                        if n_closest > 0 {
+                            expected.truncate(n_closest as usize);
+                        }
+
+                        let matches_query = results.peek().is_some_and(|r| {
+                            let a = r.base_interval.try_lock().unwrap();
+                            (a.chrom(), a.start(), a.stop())
+                                == (query.chrom.as_str(), query.start, query.stop)
+                        });
+                        if !matches_query {
+                            assert!(
+                                can_skip_ahead && expected.is_empty(),
+                                "{context}: missing {query:?}, expected {expected:?}"
+                            );
+                            continue;
+                        }
+                        let result = results.next().unwrap();
+                        let mut actual: Vec<u64> = result
+                            .overlapping
+                            .iter()
+                            .map(|hit| {
+                                let b = hit.interval.try_lock().unwrap();
+                                assert_eq!(b.chrom(), query.chrom.as_str());
+                                query
+                                    .start
+                                    .saturating_sub(b.stop())
+                                    .max(b.start().saturating_sub(query.stop))
+                            })
+                            .collect();
+                        if n_closest > 0 {
+                            assert!(actual.is_sorted(), "{context}: {actual:?}");
+                        }
+                        actual.sort_unstable();
+                        assert_eq!(actual, expected, "{context} query={query:?}");
+                    }
+                    assert!(results.next().is_none(), "{context}: extra results");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_closest_with_nested_intervals() {
+        // Expected hits are (start, stop) in reported order.
+        #[allow(clippy::type_complexity)]
+        let cases: [(&str, (u64, u64), &[(u64, u64)], i64, i64, &[(u64, u64)]); 3] = [
+            (
+                "nearest starts first",
+                (100, 110),
+                &[(0, 90), (10, 20)],
+                0,
+                1,
+                &[(0, 90)],
+            ),
+            (
+                "ended intervals behind a live one",
+                (500, 510),
+                &[(0, 1000), (10, 20), (480, 490)],
+                5,
+                0,
+                &[(0, 1000)],
+            ),
+            (
+                "several after the query within max-distance",
+                (100, 110),
+                &[(120, 130), (125, 135), (200, 210)],
+                30,
+                0,
+                &[(120, 130), (125, 135)],
+            ),
+        ];
+        let chrom_order = parse_genome("chr1\n".as_bytes()).unwrap();
+        let interval = |&(start, stop): &(u64, u64)| Interval {
+            chrom: String::from("chr1"),
+            start,
+            stop,
+            ..Default::default()
+        };
+        for (name, a, b, max_distance, n_closest, expected) in cases {
+            let mut iter = IntersectionIterator::new(
+                Box::new(Intervals::new(String::from("A"), vec![interval(&a)])),
+                vec![Box::new(Intervals::new(
+                    String::from("B"),
+                    b.iter().map(interval).collect(),
+                ))],
+                &chrom_order,
+                max_distance,
+                n_closest,
+                false,
+            )
+            .unwrap();
+            let actual: Vec<_> = iter
+                .next()
+                .unwrap()
+                .unwrap()
+                .overlapping
+                .iter()
+                .map(|o| {
+                    let p = o.interval.try_lock().unwrap();
+                    (p.start(), p.stop())
+                })
+                .collect();
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_closest_queue_stays_small() {
+        let chrom_order = parse_genome("chr1\nchr2\n".as_bytes()).unwrap();
+        let interval = |chrom: &str, start, stop| Interval {
+            chrom: String::from(chrom),
+            start,
+            stop,
+            ..Default::default()
+        };
+        // One long interval stays live, so ended intervals are always behind it.
+        let mut b = vec![interval("chr1", 0, 1_000_000)];
+        b.extend((1..2_000).map(|i| interval("chr1", i * 10, i * 10 + 5)));
+        b.extend((1..2_000).map(|i| interval("chr2", i * 10, i * 10 + 5)));
+        // The last query has nothing after it on chr1; chr2 must not be buffered.
+        let a = (1..2_100)
+            .map(|i| interval("chr1", i * 10, i * 10 + 5))
+            .collect();
+        let mut iter = IntersectionIterator::new(
+            Box::new(Intervals::new(String::from("A"), a)),
+            vec![Box::new(Intervals::new(String::from("B"), b))],
+            &chrom_order,
+            0,
+            3,
+            false,
+        )
+        .unwrap();
+        while let Some(result) = iter.next() {
+            assert_eq!(result.unwrap().overlapping.len(), 3);
+            assert!(iter.behind.len() <= 3);
+            assert!(iter.dequeue.len() <= 5, "{}", iter.dequeue.len());
+        }
+    }
+
     #[test]
     fn test_cached_coordinates_preserve_shared_previous_record_order_check() {
         let chrom_order = parse_genome("chr1\n".as_bytes()).unwrap();
@@ -2832,7 +3181,7 @@ mod tests {
             let base = intersections.base_interval.try_lock().unwrap();
             let base_start = base.start();
 
-            for q in iter.dequeue.iter() {
+            for q in iter.behind.iter().chain(iter.dequeue.iter()) {
                 let iv = q.intersection.interval.try_lock().unwrap();
                 if iv.stop() <= base_start {
                     let dist = base_start - iv.stop();
@@ -2898,6 +3247,8 @@ mod tests {
                 min_heap: BinaryHeap::new(),
                 chromosome_order: static_chromosome_order,
                 dequeue: VecDeque::new(),
+                behind: VecDeque::new(),
+                max_base_stop: (0, 0),
                 previous_interval: None,
                 called: vec![],
                 parked_chroms: vec![],
