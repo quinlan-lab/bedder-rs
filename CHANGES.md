@@ -1,4 +1,4 @@
-# unreleased
+# v0.2.2
 + `closest` without `--max-distance` no longer slows down quadratically with the number of intervals
 + Fix `closest` reporting the wrong intervals when intervals in B are nested
 + Fix `closest --max-distance` reporting only the first interval after the query
